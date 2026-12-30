@@ -14,12 +14,13 @@ architecture, so an arm64-only archive fails at link the first time somebody
 builds Release or opens the Simulator on an Intel Mac. v0.1.1 was arm64-only and
 did exactly that.
 
-**The tvOS slices have run in the Simulator and not on an Apple TV.** They are
-built from two patched crates: `netdev` and `netwatch`, which iroh depends on,
-pick their Apple code by operating system and name only `macos` and `ios`.
-`patch-crates.sh` adds `tvos` beside `ios` in both and says why that is enough.
+**The tvOS slices have run in the Simulator and not on an Apple TV.** Up to
+v0.10.0 they were built from patched copies of `netdev` and `netwatch`, two
+crates iroh depends on that chose their Apple code by operating system and
+didn't name tvOS. The versions iroh 1.7.0 uses name it themselves, so from
+v0.11.0 nothing under iroh is patched.
 
-Run once, on 2026-10-09, between a Mac and the tvOS 27.0 Simulator on that same
+v0.9.0's slice was run once, on 2026-10-09, between a Mac and the tvOS 27.0 Simulator on that same
 Mac: an endpoint started in the Simulator, dialled the Mac's, moved from the
 relay to a direct path within a second, and pulled a 50 MB file through
 `apple_iroh_forward` with the checksum it was served with. A second dialler the
@@ -236,6 +237,31 @@ it over a direct path, and a request through the forward got the server's
 answer. The server listened on no loopback port of its own, and the socket
 file was gone once it stopped.
 
+### Bytes through a relay, and bytes direct (v0.11.0)
+
+```c
+int32_t apple_iroh_moved(uint64_t *fields, int32_t cap);
+```
+
+`apple_iroh_selected` says which path is in use when it is asked. A share of
+readings taken that way says nothing about bytes: a session can be relayed for
+its first minute and send most of what it sends in that minute. This gives the
+bytes, sent and received, through a relay and directly.
+
+The counts are iroh's own, added to as each QUIC datagram goes out or comes in.
+They cover every connection and include what QUIC adds. They leave out UDP and
+IP headers, and a relay's TLS and TCP, so a relay's own bill reads a little
+higher.
+
+**Relay is only what connections carried. Direct is all of iroh's UDP**, so it
+also holds iroh's own checks of the network and its tries for a direct path.
+Neither direct count is zero where every connection was relayed, and both grow
+with nothing connected: on one Mac, 100 seconds with no peer read 308 KB sent
+and 117 KB received directly, and nothing through a relay.
+
+They run from when the library loaded and `apple_iroh_stop` doesn't reset them:
+an app that rebuilds its endpoint to mend a connection is still in one session.
+
 ### Timing a pull (v0.4.0)
 
 `apple_iroh_pull` asks a held connection's remote for bytes and counts what
@@ -261,7 +287,7 @@ v0.4.0 endpoint fail to connect rather than connect and never answer a pull.
 ## Consuming it
 
 ```bash
-VERSION=v0.10.0
+VERSION=v0.11.0
 curl -fsSL -O "https://github.com/misterbisson/apple-iroh/releases/download/$VERSION/AppleIroh.xcframework.zip"
 curl -fsSL -O "https://github.com/misterbisson/apple-iroh/releases/download/$VERSION/AppleIroh.xcframework.zip.sha256"
 shasum -a 256 -c <(echo "$(cat AppleIroh.xcframework.zip.sha256)  AppleIroh.xcframework.zip")
@@ -272,10 +298,15 @@ unzip -q AppleIroh.xcframework.zip
 can be replaced; a checksum cannot. A fetch step that verifies nothing will
 happily install something else.
 
-Link against `CoreFoundation`, `Security`, `SystemConfiguration`, `Network` and
-`c++`. `Network` is not optional: iroh carries an iOS-specific path monitor
-calling `nw_path_monitor_*`, which is also what notices a device moving from
-Wi-Fi to cellular.
+Link against `CoreFoundation`, `Security`, `SystemConfiguration`, `Network`,
+`c++` and, **from v0.11.0, `resolv`**. iOS and tvOS need `resolv`, where the
+network's DNS servers are now read through it, and fail to link on
+`_res_9_ninit` without it. macOS doesn't need it and links with it.
+`link-check.sh` links every slice against exactly this list.
+
+`Network` is not optional: iroh carries an iOS-specific path monitor calling
+`nw_path_monitor_*`, which is also what notices a device moving from Wi-Fi to
+cellular.
 
 ## Building it yourself
 

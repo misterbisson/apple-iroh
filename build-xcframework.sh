@@ -12,10 +12,6 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# **Two of iroh's dependencies do not name tvOS**, so they are patched before
-# anything is built. `patch-crates.sh` says what the patch is and why.
-./patch-crates.sh
-
 # **Seven Rust targets, five xcframework slices**, because a slice may be
 # universal and a Rust build never is.
 #

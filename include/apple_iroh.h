@@ -177,6 +177,29 @@ int32_t apple_iroh_expose_unix(const char *path);
 #define APPLE_IROH_CARRIED_FIELDS           (8)
 int32_t apple_iroh_carried(uint64_t *fields, int32_t cap);
 
+/* Bytes sent and received through a relay, and directly, as
+ * APPLE_IROH_MOVED_FIELDS uint64 slots at the indices below; returns
+ * APPLE_IROH_MOVED_FIELDS. (v0.11.0)
+ *
+ * Counted as each QUIC datagram goes out or comes in, over every connection, so
+ * it is more than apple_iroh_carried counts for the same streams. UDP and IP
+ * headers, and a relay's TLS and TCP, aren't in it.
+ *
+ * Relay is only what connections sent and received through a relay. Direct is
+ * all of iroh's UDP, so it also holds iroh's own checks of the network and its
+ * tries for a direct path. Neither direct count is zero where every connection
+ * was relayed, and both grow with nothing connected.
+ *
+ * Since the library loaded, across every endpoint it has run: unlike
+ * apple_iroh_carried, stopping and starting doesn't reset it. Never blocks, and
+ * works with no endpoint running. */
+#define APPLE_IROH_MOVED_RELAY_SENT      (0)
+#define APPLE_IROH_MOVED_RELAY_RECEIVED  (1)
+#define APPLE_IROH_MOVED_DIRECT_SENT     (2)
+#define APPLE_IROH_MOVED_DIRECT_RECEIVED (3)
+#define APPLE_IROH_MOVED_FIELDS          (4)
+int32_t apple_iroh_moved(uint64_t *fields, int32_t cap);
+
 /* Drops every held connection, every forward, the exposed port or socket and
  * the endpoint. */
 void apple_iroh_stop(void);
