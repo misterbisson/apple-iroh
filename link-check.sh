@@ -23,7 +23,7 @@ trap 'rm -rf "$work"' EXIT
 {
 	echo '#include "apple_iroh.h"'
 	echo 'const void *const all[] = {'
-	grep -oE 'apple_iroh_[a-z_]+\(' include/apple_iroh.h | tr -d '(' | sort -u | sed 's/.*/(const void *)&,/'
+	grep -oE 'apple_iroh_[a-z0-9_]+\(' include/apple_iroh.h | tr -d '(' | sort -u | sed 's/.*/(const void *)&,/'
 	echo '};'
 	echo 'int main(int argc, char **argv) { return all[argc] == 0; }'
 } >"$work/main.c"
