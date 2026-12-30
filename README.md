@@ -251,10 +251,13 @@ bytes, sent and received, through a relay and directly.
 The counts are iroh's own, added to as each QUIC datagram goes out or comes in.
 They cover every connection and include what QUIC adds. They leave out UDP and
 IP headers, and a relay's TLS and TCP, so a relay's own bill reads a little
-higher. **Direct is all of iroh's UDP, and sent is counted when a datagram is
-handed to the system.** Hole punches nothing answered are in it, so it isn't
-zero where every connection was relayed. With UDP blocked on a Mac, half a
-minute read 348 KB sent directly and none received.
+higher.
+
+**Relay is only what connections carried. Direct is all of iroh's UDP**, so it
+also holds iroh's own checks of the network and its tries for a direct path.
+Neither direct count is zero where every connection was relayed, and both grow
+with nothing connected: on one Mac, 100 seconds with no peer read 308 KB sent
+and 117 KB received directly, and nothing through a relay.
 
 They run from when the library loaded and `apple_iroh_stop` doesn't reset them:
 an app that rebuilds its endpoint to mend a connection is still in one session.

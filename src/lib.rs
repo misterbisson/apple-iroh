@@ -656,10 +656,14 @@ pub extern "C" fn apple_iroh_carried(fields: *mut u64, cap: i32) -> i32 {
 /// acknowledgements, anything sent again. It is more than `apple_iroh_carried`
 /// counts for the same streams. It leaves out what goes around the datagrams,
 /// which is UDP and IP headers on a direct path and TLS and TCP on a relayed
-/// one. **Direct is all of iroh's UDP**, and sent is counted when a datagram is
-/// handed to the system. So the hole punches nothing answered are in it, and
-/// it isn't zero where every connection was relayed: on a Mac with UDP blocked,
-/// half a minute read 348 KB sent and none received.
+/// one.
+///
+/// **Relay is only what connections carried. Direct is all of iroh's UDP**, so
+/// it also holds iroh's own checks of the network and its tries for a direct
+/// path, counted as they are handed to the system. Neither direct count is zero
+/// where every connection was relayed, and both grow with nothing connected: on
+/// one Mac, 100 seconds with no peer read 308 KB sent and 117 KB received
+/// directly, and nothing through a relay.
 ///
 /// **Since the library loaded, across every endpoint it has run**, unlike
 /// `apple_iroh_carried`: an app that rebuilds its endpoint to mend a

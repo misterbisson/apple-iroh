@@ -183,10 +183,12 @@ int32_t apple_iroh_carried(uint64_t *fields, int32_t cap);
  *
  * Counted as each QUIC datagram goes out or comes in, over every connection, so
  * it is more than apple_iroh_carried counts for the same streams. UDP and IP
- * headers, and a relay's TLS and TCP, aren't in it. Direct is all of iroh's UDP,
- * and sent is counted when a datagram is handed to the system: hole punches
- * nothing answered are in it, so it isn't zero where every connection was
- * relayed.
+ * headers, and a relay's TLS and TCP, aren't in it.
+ *
+ * Relay is only what connections sent and received through a relay. Direct is
+ * all of iroh's UDP, so it also holds iroh's own checks of the network and its
+ * tries for a direct path. Neither direct count is zero where every connection
+ * was relayed, and both grow with nothing connected.
  *
  * Since the library loaded, across every endpoint it has run: unlike
  * apple_iroh_carried, stopping and starting doesn't reset it. Never blocks, and
