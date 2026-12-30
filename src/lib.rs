@@ -33,6 +33,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
+use iroh::metrics::EndpointMetrics;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
@@ -164,6 +165,54 @@ fn count(slot: usize, by: u64) {
     CARRIED[slot].fetch_add(by, Ordering::Relaxed);
 }
 
+/// **What crossed the network, by the way it went**, at the `MOVED_*` indices
+/// (v0.11.0).
+pub const MOVED_RELAY_SENT: usize = 0;
+pub const MOVED_RELAY_RECEIVED: usize = 1;
+pub const MOVED_DIRECT_SENT: usize = 2;
+pub const MOVED_DIRECT_RECEIVED: usize = 3;
+pub const MOVED_FIELDS: usize = 4;
+
+/// The endpoints that have stopped, added up, and iroh's own counters for the
+/// one running now.
+///
+/// Behind a lock of its own and not `ENDPOINT`'s, which `start` and `stop` hold
+/// while they wait on the network. This one is only ever held for a copy, so
+/// reading the counts never blocks.
+struct Moved {
+    before: [u64; MOVED_FIELDS],
+    running: Option<EndpointMetrics>,
+}
+
+static MOVED: Mutex<Moved> = Mutex::new(Moved { before: [0; MOVED_FIELDS], running: None });
+
+impl Moved {
+    fn total(&self) -> [u64; MOVED_FIELDS] {
+        let mut out = self.before;
+        if let Some(metrics) = &self.running {
+            let socket = &metrics.socket;
+            out[MOVED_RELAY_SENT] += socket.send_relay.get();
+            out[MOVED_RELAY_RECEIVED] += socket.recv_data_relay.get();
+            out[MOVED_DIRECT_SENT] += socket.send_ipv4.get() + socket.send_ipv6.get();
+            out[MOVED_DIRECT_RECEIVED] += socket.recv_data_ipv4.get() + socket.recv_data_ipv6.get();
+        }
+        out
+    }
+
+    /// Moves on to another endpoint, or to none, keeping what the last counted.
+    fn follow(&mut self, next: Option<EndpointMetrics>) {
+        self.before = self.total();
+        self.running = next;
+    }
+}
+
+fn moved() -> std::sync::MutexGuard<'static, Moved> {
+    match MOVED.lock() {
+        Ok(moved) => moved,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 fn runtime() -> &'static Runtime {
     RT.get_or_init(|| {
         Runtime::new().expect("apple-iroh: could not build a tokio runtime")
@@ -243,6 +292,8 @@ fn start(secret: Option<SecretKey>) -> i32 {
     for slot in &CARRIED {
         slot.store(0, Ordering::Relaxed);
     }
+
+    moved().follow(Some(endpoint.metrics().clone()));
 
     // Accept in the background and hold whatever arrives. The probe has no
     // protocol yet; what it needs is that a connection exists and stays up so
@@ -592,6 +643,37 @@ pub extern "C" fn apple_iroh_carried(fields: *mut u64, cap: i32) -> i32 {
         unsafe { *fields.add(index) = slot.load(Ordering::Relaxed) };
     }
     CARRIED_FIELDS as i32
+}
+
+/// **How many bytes this device sent and received through a relay, and how many
+/// directly**, at the `MOVED_*` indices. Returns `MOVED_FIELDS`. (v0.11.0)
+///
+/// `apple_iroh_selected` says which path is in use when it is asked. This says
+/// what each kind of path has carried, which is what a relay is paid for by.
+///
+/// Counted by iroh's socket as each QUIC datagram goes out or comes in, so it
+/// covers every connection and everything QUIC adds: headers,
+/// acknowledgements, anything sent again. It is more than `apple_iroh_carried`
+/// counts for the same streams. It leaves out what goes around the datagrams,
+/// which is UDP and IP headers on a direct path and TLS and TCP on a relayed
+/// one. **Direct is all of iroh's UDP**, and sent is counted when a datagram is
+/// handed to the system. So the hole punches nothing answered are in it, and
+/// it isn't zero where every connection was relayed: on a Mac with UDP blocked,
+/// half a minute read 348 KB sent and none received.
+///
+/// **Since the library loaded, across every endpoint it has run**, unlike
+/// `apple_iroh_carried`: an app that rebuilds its endpoint to mend a
+/// connection is still in one session. It never blocks, and it works with no
+/// endpoint running.
+#[unsafe(no_mangle)]
+pub extern "C" fn apple_iroh_moved(fields: *mut u64, cap: i32) -> i32 {
+    if fields.is_null() || cap < MOVED_FIELDS as i32 {
+        return ERR_BUFFER;
+    }
+    let total = moved().total();
+    // SAFETY: non-null with at least MOVED_FIELDS of room, checked above.
+    unsafe { std::ptr::copy_nonoverlapping(total.as_ptr(), fields, MOVED_FIELDS) };
+    MOVED_FIELDS as i32
 }
 
 /// **Times bytes arriving from `id_hex`** for `duration_ms`, and writes how
@@ -1036,6 +1118,7 @@ pub extern "C" fn apple_iroh_stop() {
     };
     if let Some(endpoint) = slot.take() {
         runtime().block_on(endpoint.close());
+        moved().follow(None);
     }
 }
 
@@ -1085,6 +1168,40 @@ fn write_out(text: &str, buf: *mut c_char, cap: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moved_keeps_what_a_stopped_endpoint_counted() {
+        let metrics = |by: u64| {
+            let metrics = EndpointMetrics::default();
+            metrics.socket.send_relay.inc_by(by);
+            metrics.socket.recv_data_relay.inc_by(by * 10);
+            metrics.socket.send_ipv4.inc_by(by * 100);
+            metrics.socket.send_ipv6.inc_by(by * 200);
+            metrics.socket.recv_data_ipv4.inc_by(by * 1000);
+            metrics.socket.recv_data_ipv6.inc_by(by * 2000);
+            metrics
+        };
+        let mut moved = Moved { before: [0; MOVED_FIELDS], running: None };
+        assert_eq!(moved.total(), [0, 0, 0, 0]);
+        let first = metrics(1);
+        moved.follow(Some(first.clone()));
+        assert_eq!(moved.total(), [1, 10, 300, 3000]);
+        // The counters are shared with the endpoint, not copied from it.
+        first.socket.send_relay.inc_by(4);
+        assert_eq!(moved.total(), [5, 10, 300, 3000]);
+        moved.follow(None);
+        assert_eq!(moved.total(), [5, 10, 300, 3000]);
+        moved.follow(Some(metrics(2)));
+        assert_eq!(moved.total(), [7, 30, 900, 9000]);
+    }
+
+    #[test]
+    fn moved_refuses_a_short_buffer() {
+        let mut fields = [7u64; MOVED_FIELDS];
+        assert_eq!(apple_iroh_moved(fields.as_mut_ptr(), MOVED_FIELDS as i32 - 1), ERR_BUFFER);
+        assert_eq!(apple_iroh_moved(std::ptr::null_mut(), MOVED_FIELDS as i32), ERR_BUFFER);
+        assert_eq!(fields, [7; MOVED_FIELDS]);
+    }
 
     fn kind(text: &str) -> i32 {
         ip_kind(text.parse().unwrap())
