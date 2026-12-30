@@ -295,10 +295,15 @@ unzip -q AppleIroh.xcframework.zip
 can be replaced; a checksum cannot. A fetch step that verifies nothing will
 happily install something else.
 
-Link against `CoreFoundation`, `Security`, `SystemConfiguration`, `Network` and
-`c++`. `Network` is not optional: iroh carries an iOS-specific path monitor
-calling `nw_path_monitor_*`, which is also what notices a device moving from
-Wi-Fi to cellular.
+Link against `CoreFoundation`, `Security`, `SystemConfiguration`, `Network`,
+`c++` and, **from v0.11.0, `resolv`**. iOS and tvOS need `resolv`, where the
+network's DNS servers are now read through it, and fail to link on
+`_res_9_ninit` without it. macOS doesn't need it and links with it.
+`link-check.sh` links every slice against exactly this list.
+
+`Network` is not optional: iroh carries an iOS-specific path monitor calling
+`nw_path_monitor_*`, which is also what notices a device moving from Wi-Fi to
+cellular.
 
 ## Building it yourself
 

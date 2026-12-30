@@ -38,8 +38,14 @@ jobs:
           xcodebuild -version
           sw_vers
 
+      - name: Test
+        run: cargo test --lib --locked
+
       - name: Build
         run: ./build-xcframework.sh
+
+      - name: Link every slice as a consumer does
+        run: ./link-check.sh
 
       - name: Checksum, where a person reading the log can see it
         run: |
