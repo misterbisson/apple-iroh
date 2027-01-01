@@ -47,6 +47,9 @@ jobs:
       - name: Link every slice as a consumer does
         run: ./link-check.sh
 
+      - name: No slice names an n0 server
+        run: ./n0-check.sh
+
       - name: Checksum, where a person reading the log can see it
         run: |
           echo "sha256: $(cat build/AppleIroh.xcframework.zip.sha256)"

@@ -29,6 +29,7 @@ extern "C" {
 #define APPLE_IROH_ERR_STREAM          (-10)
 #define APPLE_IROH_ERR_PORT            (-11) /* bad port, or loopback bind failed */
 #define APPLE_IROH_ERR_PATH            (-12) /* socket path not UTF-8, or too long */
+#define APPLE_IROH_ERR_RELAY           (-13) /* a relay list, or a relay, that can't be used */
 
 /* A secret key is exactly this many bytes. */
 #define APPLE_IROH_SECRET_KEY_LEN      (32)
@@ -38,15 +39,50 @@ extern "C" {
 #define APPLE_IROH_PATH_RELAY  (1)
 #define APPLE_IROH_PATH_DIRECT (2)
 
-/* Binds an endpoint and starts accepting — from ids on the allow list only.
- * Accepting matters even on a side that only dials, because hole punching is
- * two-sided. Generates a new key, and so a new id, every call. */
-int32_t apple_iroh_start(void);
+/* One relay. url is https://, or http:// to this machine's own loopback address
+ * (there is no TLS on that one, so a token would be readable anywhere else).
+ * token is sent to the relay as Authorization: Bearer, or is NULL. quic_port is
+ * the UDP port the relay tells an endpoint its public address on, 0 for iroh's
+ * default of 7842. The strings are copied. (v0.12.0) */
+typedef struct {
+    const char *url;
+    const char *token;
+    int32_t quic_port;
+} apple_iroh_relay_entry;
 
-/* Binds under a caller-kept secret key, so the endpoint id is the same on every
- * launch. The id is the public half of the key; apple_iroh_start generates a
- * new key, and so a new id, every time. len must be APPLE_IROH_SECRET_KEY_LEN. */
-int32_t apple_iroh_start_with_secret(const uint8_t *key, int32_t len);
+/* Binds an endpoint with THESE relays and no lookup service, and starts
+ * accepting — from ids on the allow list only. Accepting matters even on a side
+ * that only dials, because hole punching is two-sided. (v0.12.0)
+ *
+ * key is a 32-byte secret key the caller kept, or NULL with a length of 0 for a
+ * new one. The id is the public half of the key, so a new key is a new id.
+ *
+ * There is no other way to start, and no default list. Up to v0.11.0 this took
+ * no relays and used n0's public ones, with n0's lookup. Now an empty list, or
+ * one with a wrong entry anywhere in it, is APPLE_IROH_ERR_RELAY and nothing
+ * starts. */
+int32_t apple_iroh_start(const uint8_t *key, int32_t key_len,
+                         const apple_iroh_relay_entry *relays, int32_t relay_count);
+
+/* Gives a running endpoint one more relay. APPLE_IROH_ERR_RELAY for an address
+ * already listed, even with another token: iroh goes on showing a relay the
+ * token it first used. To give a new token, spell the address another way
+ * (https://relay/?2), add that, then remove the old spelling. (v0.12.0) */
+int32_t apple_iroh_add_relay(const apple_iroh_relay_entry *relay);
+
+/* Takes one relay away from a running endpoint. iroh stays with a relay that
+ * refuses it, so leaving one is the caller's to decide. APPLE_IROH_ERR_RELAY for
+ * one that isn't listed, and for the last one. (v0.12.0) */
+int32_t apple_iroh_remove_relay(const char *url);
+
+/* The relay this endpoint can be found at, and what came of the last try at it,
+ * in state (nullable). Returns the bytes written, or 0 when none is picked yet.
+ * Refused and failed are kept while iroh tries again. (v0.12.0) */
+#define APPLE_IROH_HOME_CONNECTING (0) /* no try has ended yet, or it was lost */
+#define APPLE_IROH_HOME_CONNECTED  (1)
+#define APPLE_IROH_HOME_REFUSED    (2) /* the relay answered, and said no */
+#define APPLE_IROH_HOME_FAILED     (3) /* the relay didn't answer, or the connection broke */
+int32_t apple_iroh_home(char *buf, int32_t cap, int32_t *state);
 
 /* Writes the running endpoint's 32-byte secret key, and returns 32. Whoever
  * holds these bytes can answer as this endpoint: keep them where only this
@@ -56,10 +92,24 @@ int32_t apple_iroh_secret_key(uint8_t *buf, int32_t cap);
 /* Writes this endpoint's id, 64 hex characters. */
 int32_t apple_iroh_endpoint_id(char *buf, int32_t cap);
 
-/* Dials a remote and holds the connection open. BLOCKS — call it off the main
+/* Dials a remote through every relay listed, and holds the connection open.
+ * There is no lookup, so both sides have to list a relay the other uses. BLOCKS — call it off the main
  * thread. A dial that reaches a relay, exchanges addresses and attempts a hole
  * punch is not fast, and on a bad network it is slow. */
 int32_t apple_iroh_connect(const char *id_hex);
+
+/* Ends the held connection to one remote, so the next dial starts clean. A
+ * connection through a relay that has gone is silent for 35 seconds before it
+ * ends, and dialling beside it finds the same dead path. What it carried fails,
+ * a forward keeps its port, and apple_iroh_path returns APPLE_IROH_ERR_CLOSED
+ * until something dials again. (v0.12.0) */
+int32_t apple_iroh_close(const char *id_hex);
+
+/* How many packets have arrived on the held connection. iroh sends one every 5
+ * seconds with nothing to carry, so this moves on a slow connection and an idle
+ * one, and stops on a dead one. A new connection starts from 0.
+ * APPLE_IROH_ERR_CLOSED once it has closed. (v0.12.0) */
+int32_t apple_iroh_packets(const char *id_hex, uint64_t *received);
 
 /* How the connection is currently carried: APPLE_IROH_PATH_RELAY |
  * APPLE_IROH_PATH_DIRECT. Zero means the remote is known with no address in

@@ -64,8 +64,8 @@ fleet. Both treat the relay as a correctness floor and never as the path the
 bytes should take.
 
 ```c
-int32_t apple_iroh_start(void);                                   /* new key each call */
-int32_t apple_iroh_start_with_secret(const uint8_t *key, int32_t len);  /* stable id */
+int32_t apple_iroh_start(const uint8_t *key, int32_t key_len,     /* your relays, and no others */
+                         const apple_iroh_relay_entry *relays, int32_t relay_count);
 int32_t apple_iroh_secret_key(uint8_t *buf, int32_t cap);
 int32_t apple_iroh_endpoint_id(char *buf, int32_t cap);
 int32_t apple_iroh_allow(const char *id_hex);     /* list starts empty */
@@ -90,13 +90,59 @@ Conventions across the boundary are in `include/apple_iroh.h`. In short: every
 call returns `int32_t`, negative is an error code, nothing panics across the
 line, ids are 64 hex characters, and string-out functions refuse to truncate.
 
+### Your relays, and no others (v0.12.0)
+
+```c
+typedef struct { const char *url; const char *token; int32_t quic_port; } apple_iroh_relay_entry;
+
+int32_t apple_iroh_start(const uint8_t *key, int32_t key_len,
+                         const apple_iroh_relay_entry *relays, int32_t relay_count);
+int32_t apple_iroh_add_relay(const apple_iroh_relay_entry *relay);
+int32_t apple_iroh_remove_relay(const char *url);
+int32_t apple_iroh_home(char *buf, int32_t cap, int32_t *state);
+int32_t apple_iroh_close(const char *id_hex);
+int32_t apple_iroh_packets(const char *id_hex, uint64_t *received);
+```
+
+**This replaces `apple_iroh_start(void)` and `apple_iroh_start_with_secret`**,
+which used n0's public relays and published each endpoint to n0's lookup. n0
+calls those relays suitable for development and hobby use. Nothing here uses them
+now, and there is no default list: an empty list, or one with a wrong entry
+anywhere in it, is `APPLE_IROH_ERR_RELAY` and nothing starts. `n0-check.sh` fails
+the build if an archive holds the name of an n0 server. v0.9.0 fails it.
+
+- **Each relay has an address, and a token if it wants one.** The address is
+  `https://`, or `http://` to the machine's own loopback for a test relay.
+- **There is no lookup, so a dial goes through every relay listed.** Both sides
+  have to list a relay the other uses. The id alone isn't enough.
+- **iroh doesn't leave a relay that refuses it**, so leaving is the caller's to
+  decide, with `apple_iroh_home` and `apple_iroh_remove_relay`. The last relay
+  can't be taken away.
+- **A new token needs a new spelling of the address.** iroh goes on showing a
+  relay the token it first used. Add `https://relay/?2` with the new token, then
+  remove the old spelling. Adding an address already listed is an error, so a new
+  token can't look as if it was taken.
+- **`apple_iroh_home` keeps saying refused, or failed, while iroh tries again.**
+  iroh itself says it is connecting before each try.
+- **A connection through a relay that has gone says nothing for 35 seconds before
+  it ends**, and dialling beside it finds the same dead path. `apple_iroh_packets`
+  shows it early: iroh sends a packet every 5 seconds even with nothing to
+  carry. `apple_iroh_close` ends it, and the next dial starts clean.
+
+`cargo test` runs all of this through the published `iroh-relay` on the machine
+itself, without TLS.
+
+**Names are still looked up in DNS**, by the network's own servers. If every one
+of those fails, iroh asks Cloudflare's, Google's and Quad9's. That is iroh's
+default, left as it is.
+
 ### Identity and who may connect (v0.3.0)
 
 **An endpoint's id is the public half of its secret key.** `apple_iroh_start`
-makes a new key every call, so the id changes on every launch — fine on one
+with no key makes a new one, so the id changes on every launch — fine on one
 desk, useless when an iPad leaves the house carrying the Mac's id. Keep the key
-from `apple_iroh_secret_key`, on that device only, and pass it back to
-`apple_iroh_start_with_secret`.
+from `apple_iroh_secret_key`, on that device only, and pass it to
+`apple_iroh_start` next time.
 
 **Nobody may connect in until they are allowed.** The allow list starts empty
 and empty means nobody. QUIC's handshake already proves *who* is connecting —

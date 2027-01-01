@@ -34,7 +34,10 @@ use std::time::Duration;
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::metrics::EndpointMetrics;
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
+};
+use iroh_relay::RelayQuicConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::runtime::Runtime;
@@ -68,6 +71,9 @@ pub const ERR_STREAM: i32 = -10;
 pub const ERR_PORT: i32 = -11;
 /// A socket path that is not UTF-8, or too long for a Unix socket address.
 pub const ERR_PATH: i32 = -12;
+/// A relay list that is empty or has anything wrong in it, a relay that is
+/// already listed or isn't, or taking away the last one (v0.12.0).
+pub const ERR_RELAY: i32 = -13;
 
 /// The most bytes a Unix socket path can have on Apple platforms: `sun_path`
 /// is 104 bytes, and the last holds the NUL.
@@ -116,6 +122,29 @@ static DIALLED: Mutex<Vec<(EndpointId, Connection)>> = Mutex::new(Vec::new());
 /// Outgoing dials are not checked against this: a dial names its remote, and
 /// the handshake refuses anyone who is not that remote.
 static ALLOWED: Mutex<Vec<EndpointId>> = Mutex::new(Vec::new());
+
+/// The relays this endpoint may use, as it was last told. Empty only while
+/// nothing is running.
+///
+/// Kept here because iroh doesn't hand its own list back, and two things need
+/// it: a dial names every relay listed, and the last one can't be taken away.
+static RELAYS: Mutex<Vec<RelayUrl>> = Mutex::new(Vec::new());
+
+/// Relay states, from [`apple_iroh_home`].
+pub const HOME_CONNECTING: i32 = 0;
+pub const HOME_CONNECTED: i32 = 1;
+pub const HOME_REFUSED: i32 = 2;
+pub const HOME_FAILED: i32 = 3;
+
+/// The home relay and what came of the last try at it.
+static HOME: Mutex<Option<(RelayUrl, i32)>> = Mutex::new(None);
+
+/// What keeps `HOME`, ended with the endpoint it follows.
+static FOLLOWING: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+fn locked<T>(of: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+    of.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Incoming connections closed because their id was not allowed. Counted so a
 /// side that sees no connection can tell "nobody arrived" from "somebody
@@ -219,39 +248,220 @@ fn runtime() -> &'static Runtime {
     })
 }
 
-/// Binds an endpoint and starts accepting.
+/// One relay, as the caller gives it: `apple_iroh_relay_entry` in the header.
+#[repr(C)]
+pub struct RelayEntry {
+    /// `https://`, or `http://` to this machine's own loopback address.
+    pub url: *const c_char,
+    /// What to show the relay, sent as `Authorization: Bearer`. Null for none.
+    pub token: *const c_char,
+    /// The UDP port the relay tells an endpoint its public address on. Zero is
+    /// iroh's own default, 7842.
+    pub quic_port: i32,
+}
+
+/// Binds an endpoint **with the caller's own relays and no lookup**, and starts
+/// accepting. (v0.12.0)
+///
+/// **There is no other way to start.** Until v0.11.0 the library started with
+/// iroh's `N0` preset: n0's public relays, and n0's servers to publish this
+/// endpoint's address to and look others up in. That preset isn't used here any
+/// more, so a list that is empty or wrong has nothing to fall back to. It is
+/// `ERR_RELAY`, and nothing starts.
+///
+/// `key` is a 32-byte secret key the caller kept, or null with a length of zero
+/// for a new one. The endpoint id is the public half, so a new key is a new id.
+/// That is fine for two endpoints on one desk and useless for the case this
+/// exists for: a Mac left at home and an iPad in a café, where the id the iPad
+/// carried out of the door has to still be the Mac's id when it dials. Any other
+/// length is `ERR_BAD_KEY` rather than a key silently derived from the wrong
+/// bytes.
+///
+/// Every entry has to be good, or none is used: a typing mistake in one of two
+/// relays should be found by whoever made it and not by people far from the
+/// other one.
 ///
 /// Accepting matters even for the side that only dials: hole punching is
 /// two-sided, and an endpoint that will not accept cannot be punched to.
 #[unsafe(no_mangle)]
-pub extern "C" fn apple_iroh_start() -> i32 {
-    start(None)
+pub extern "C" fn apple_iroh_start(
+    key: *const u8,
+    key_len: i32,
+    relays: *const RelayEntry,
+    relay_count: i32,
+) -> i32 {
+    let secret = match (key.is_null(), key_len) {
+        (true, 0) => SecretKey::generate(),
+        (false, SECRET_KEY_LEN) => {
+            let mut bytes = [0u8; 32];
+            // SAFETY: non-null and exactly 32 bytes, checked above.
+            bytes.copy_from_slice(unsafe { std::slice::from_raw_parts(key, 32) });
+            SecretKey::from_bytes(&bytes)
+        }
+        _ => return ERR_BAD_KEY,
+    };
+    if relays.is_null() || relay_count <= 0 {
+        return ERR_RELAY;
+    }
+    // SAFETY: non-null, and the caller passes that many entries.
+    let entries = unsafe { std::slice::from_raw_parts(relays, relay_count as usize) };
+    let mut listed: Vec<RelayConfig> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match relay_config(entry) {
+            Some(config) if !listed.iter().any(|known| known.url == config.url) => listed.push(config),
+            _ => return ERR_RELAY,
+        }
+    }
+    start(secret, listed)
 }
 
-/// Binds an endpoint **under a key the caller kept**, and starts accepting.
-///
-/// The endpoint id is the public half of the secret key, so an endpoint started
-/// with [`apple_iroh_start`] has a new id every time. That is fine for two
-/// endpoints on one desk and useless for the case this exists for: a Mac left
-/// at home and an iPad in a café, where the id the iPad carried out of the door
-/// has to still be the Mac's id when it dials. So the app keeps the key — in
-/// the keychain, on that device only — and hands it back here on every launch.
-///
-/// `len` must be exactly [`SECRET_KEY_LEN`]; anything else is `ERR_BAD_KEY`
-/// rather than a key silently derived from the wrong bytes.
-#[unsafe(no_mangle)]
-pub extern "C" fn apple_iroh_start_with_secret(key: *const u8, len: i32) -> i32 {
-    if key.is_null() || len != SECRET_KEY_LEN {
-        return ERR_BAD_KEY;
+/// What iroh needs to know of one relay, or nil when the entry isn't one.
+fn relay_config(entry: &RelayEntry) -> Option<RelayConfig> {
+    let url = relay_url(entry.url)?;
+    let port = match entry.quic_port {
+        0 => RelayQuicConfig::default().port,
+        1..=65535 => entry.quic_port as u16,
+        _ => return None,
+    };
+    // A relay without TLS has no QUIC either.
+    let quic = (url.scheme() == "https").then(|| RelayQuicConfig::new(port));
+    let config = RelayConfig::new(url, quic);
+    if entry.token.is_null() {
+        return Some(config);
     }
-    let mut bytes = [0u8; 32];
-    // SAFETY: non-null and exactly 32 bytes, checked above.
-    bytes.copy_from_slice(unsafe { std::slice::from_raw_parts(key, 32) });
-    start(Some(SecretKey::from_bytes(&bytes)))
+    // SAFETY: non-null, and the caller passes a NUL-terminated string.
+    let token = unsafe { CStr::from_ptr(entry.token) }.to_str().ok()?;
+    // It crosses as an HTTP header, so anything but visible ASCII would be a
+    // relay that never connects and never says why.
+    (!token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic())).then(|| config.with_auth_token(token))
+}
+
+/// A relay's address, or nil. Over plain HTTP the token would be there for
+/// anybody on the network to read, so that is only for this machine itself.
+fn relay_url(text: *const c_char) -> Option<RelayUrl> {
+    if text.is_null() {
+        return None;
+    }
+    // SAFETY: non-null, and the caller passes a NUL-terminated string.
+    let url: RelayUrl = unsafe { CStr::from_ptr(text) }.to_str().ok()?.parse().ok()?;
+    let host = url.host_str().filter(|host| !host.is_empty())?;
+    let here = matches!(host, "127.0.0.1" | "[::1]" | "localhost");
+    let fine = match url.scheme() {
+        "https" => true,
+        "http" => here,
+        _ => false,
+    };
+    (fine && url.username().is_empty() && url.password().is_none()).then_some(url)
+}
+
+/// **Gives a running endpoint one more relay.** (v0.12.0)
+///
+/// `ERR_RELAY` for an address already listed, and that matters most when only
+/// the token is new: iroh goes on showing a relay the token it first used. To
+/// give a new one, spell the address another way, such as `https://relay/?2`,
+/// add that, and take the old spelling away. To iroh it is another relay, and to
+/// the server the same one.
+#[unsafe(no_mangle)]
+pub extern "C" fn apple_iroh_add_relay(relay: *const RelayEntry) -> i32 {
+    let Some(endpoint) = endpoint() else {
+        return ERR_NOT_STARTED;
+    };
+    // SAFETY: the caller passes null or one entry.
+    let Some(config) = unsafe { relay.as_ref() }.and_then(relay_config) else {
+        return ERR_RELAY;
+    };
+    let mut listed = locked(&RELAYS);
+    if listed.contains(&config.url) {
+        return ERR_RELAY;
+    }
+    listed.push(config.url.clone());
+    runtime().block_on(endpoint.insert_relay(config.url.clone(), config.into()));
+    0
+}
+
+/// **Takes one relay away from a running endpoint.** (v0.12.0)
+///
+/// iroh picks its home relay by distance and stays with one that refuses it, so
+/// leaving is the caller's to decide. `ERR_RELAY` for one that isn't listed, and
+/// for the last: an endpoint always has a relay to be found through.
+#[unsafe(no_mangle)]
+pub extern "C" fn apple_iroh_remove_relay(url: *const c_char) -> i32 {
+    let Some(endpoint) = endpoint() else {
+        return ERR_NOT_STARTED;
+    };
+    let Some(url) = relay_url(url) else {
+        return ERR_RELAY;
+    };
+    let mut listed = locked(&RELAYS);
+    if listed.len() < 2 || !listed.contains(&url) {
+        return ERR_RELAY;
+    }
+    listed.retain(|known| *known != url);
+    runtime().block_on(endpoint.remove_relay(&url));
+    0
+}
+
+/// **Which relay this endpoint can be found at**, and what came of the last try
+/// at it. (v0.12.0)
+///
+/// Writes the address into `buf` and a `HOME_*` state into `state`, which may be
+/// null. Returns the bytes written, or zero when no relay has been picked yet.
+///
+/// iroh says it is connecting again between every two tries at a relay that
+/// refuses it. This keeps saying refused, or failed, until a try ends another
+/// way, so one look is enough.
+#[unsafe(no_mangle)]
+pub extern "C" fn apple_iroh_home(buf: *mut c_char, cap: i32, state: *mut i32) -> i32 {
+    if endpoint().is_none() {
+        return ERR_NOT_STARTED;
+    }
+    let Some((url, now)) = locked(&HOME).clone() else {
+        return 0;
+    };
+    let written = write_out(url.as_str(), buf, cap);
+    if written >= 0 && !state.is_null() {
+        // SAFETY: non-null, checked here.
+        unsafe { *state = now };
+    }
+    written
+}
+
+/// What to say of a home relay, from what was said before and what iroh says
+/// now. `outcome` is nil while a try is under way.
+fn home_after(before: Option<(RelayUrl, i32)>, url: RelayUrl, outcome: Option<i32>) -> (RelayUrl, i32) {
+    let state = outcome.unwrap_or_else(|| match before {
+        Some((known, state)) if known == url && state != HOME_CONNECTED => state,
+        _ => HOME_CONNECTING,
+    });
+    (url, state)
+}
+
+/// Follows iroh's home relay until the endpoint closes.
+async fn follow_home(endpoint: Endpoint) {
+    let mut watcher = endpoint.home_relay_status();
+    loop {
+        {
+            let now = watcher.get().into_iter().next().map(|status| {
+                let outcome = if status.is_connected() {
+                    Some(HOME_CONNECTED)
+                } else if status.auth_denied_reason().is_some() {
+                    Some(HOME_REFUSED)
+                } else {
+                    status.last_error().map(|_| HOME_FAILED)
+                };
+                (status.url().clone(), outcome)
+            });
+            let mut home = locked(&HOME);
+            *home = now.map(|(url, outcome)| home_after(home.take(), url, outcome));
+        }
+        if watcher.updated().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Writes this endpoint's 32-byte secret key, so a caller that started with
-/// [`apple_iroh_start`] can keep the key it was given and reuse it.
+/// a null key can keep the one it was given and reuse it.
 ///
 /// Returns 32. **The caller now holds the thing that is this endpoint's
 /// identity**: whoever has these bytes can answer as it.
@@ -269,7 +479,7 @@ pub extern "C" fn apple_iroh_secret_key(buf: *mut u8, cap: i32) -> i32 {
     SECRET_KEY_LEN
 }
 
-fn start(secret: Option<SecretKey>) -> i32 {
+fn start(secret: SecretKey, relays: Vec<RelayConfig>) -> i32 {
     let mut slot = match ENDPOINT.lock() {
         Ok(slot) => slot,
         Err(poisoned) => poisoned.into_inner(),
@@ -277,13 +487,16 @@ fn start(secret: Option<SecretKey>) -> i32 {
     if slot.is_some() {
         return ERR_ALREADY_STARTED;
     }
+    let urls = relays.iter().map(|relay| relay.url.clone()).collect();
     let built = runtime().block_on(async {
-        let builder = Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]);
-        let builder = match secret {
-            Some(secret) => builder.secret_key(secret),
-            None => builder,
-        };
-        builder.bind().await
+        // `Minimal` is a choice of cryptography and nothing else: no relay, and
+        // no service to publish to or look anything up in.
+        Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .secret_key(secret)
+            .relay_mode(RelayMode::Custom(RelayMap::from_iter(relays)))
+            .bind()
+            .await
     });
     let endpoint = match built {
         Ok(endpoint) => endpoint,
@@ -294,6 +507,10 @@ fn start(secret: Option<SecretKey>) -> i32 {
     }
 
     moved().follow(Some(endpoint.metrics().clone()));
+    *locked(&RELAYS) = urls;
+    *locked(&HOME) = None;
+    let following = runtime().spawn(follow_home(endpoint.clone()));
+    *locked(&FOLLOWING) = Some(following);
 
     // Accept in the background and hold whatever arrives. The probe has no
     // protocol yet; what it needs is that a connection exists and stays up so
@@ -796,7 +1013,12 @@ pub extern "C" fn apple_iroh_endpoint_id(buf: *mut c_char, cap: i32) -> i32 {
     write_out(&hex(endpoint.id().as_bytes()), buf, cap)
 }
 
-/// Dials a remote by its hex id and holds the connection open.
+/// Dials a remote by its hex id, **through every relay listed at once**, and
+/// holds the connection open.
+///
+/// With no lookup, an id alone says nothing of where its endpoint is. Whichever
+/// of the relays it is connected to answers, so both sides have to list one the
+/// other uses.
 ///
 /// **Blocks.** Call it off the main thread: a dial that has to reach a relay,
 /// exchange addresses and attempt a hole punch is not a fast operation, and on
@@ -809,8 +1031,9 @@ pub extern "C" fn apple_iroh_connect(id_hex: *const c_char) -> i32 {
     let Some(id) = parse_id(id_hex) else {
         return ERR_BAD_ID;
     };
+    let through: Vec<_> = locked(&RELAYS).iter().cloned().map(TransportAddr::Relay).collect();
     let dialled = runtime().block_on(async move {
-        endpoint.connect(EndpointAddr::new(id), ALPN).await
+        endpoint.connect(EndpointAddr::from_parts(id, through), ALPN).await
     });
     match dialled {
         Ok(conn) => {
@@ -819,6 +1042,51 @@ pub extern "C" fn apple_iroh_connect(id_hex: *const c_char) -> i32 {
         }
         Err(_) => ERR_CONNECT,
     }
+}
+
+/// **Ends the held connection to one remote.** (v0.12.0)
+///
+/// A connection through a relay that has gone away says nothing for 35 seconds
+/// and then ends, and dialling beside it finds the same dead path. Ended first,
+/// the next dial starts clean. What was being carried over it fails, a forward
+/// keeps its port, and `apple_iroh_path` says `ERR_CLOSED` until something
+/// dials again. The endpoint stays as it is.
+#[unsafe(no_mangle)]
+pub extern "C" fn apple_iroh_close(id_hex: *const c_char) -> i32 {
+    let Some(id) = parse_id(id_hex) else {
+        return ERR_BAD_ID;
+    };
+    let Some(conn) = held(&id) else {
+        return ERR_NO_REMOTE;
+    };
+    conn.close(0u32.into(), b"closed");
+    0
+}
+
+/// **How many packets have arrived on the held connection**, over every path it
+/// has had. (v0.12.0)
+///
+/// Everything QUIC receives counts, so this moves while nothing is being
+/// carried: iroh keeps each path alive with a packet every 5 seconds. That is
+/// what tells a slow connection from a dead one. A new connection starts from
+/// nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn apple_iroh_packets(id_hex: *const c_char, received: *mut u64) -> i32 {
+    let Some(id) = parse_id(id_hex) else {
+        return ERR_BAD_ID;
+    };
+    if received.is_null() {
+        return ERR_BUFFER;
+    }
+    let Some(conn) = held(&id) else {
+        return ERR_NO_REMOTE;
+    };
+    if conn.close_reason().is_some() {
+        return ERR_CLOSED;
+    }
+    // SAFETY: non-null, checked above.
+    unsafe { *received = conn.stats().udp_rx.datagrams };
+    0
 }
 
 /// How the connection to `id_hex` is currently being carried, as
@@ -1133,6 +1401,11 @@ pub extern "C" fn apple_iroh_stop() {
         runtime().block_on(endpoint.close());
         moved().follow(None);
     }
+    if let Some(following) = locked(&FOLLOWING).take() {
+        following.abort();
+    }
+    locked(&RELAYS).clear();
+    *locked(&HOME) = None;
 }
 
 // MARK: - Crossing the boundary
@@ -1239,5 +1512,262 @@ mod tests {
         assert_eq!(kind("2001:db8::1"), ADDR_PUBLIC + ADDR_V6);
         // A v4 address carried in v6 form is the v4 address.
         assert_eq!(kind("::ffff:192.168.1.20"), ADDR_PRIVATE);
+    }
+
+    // MARK: Relays
+
+    use iroh_relay::server::{Access, AccessControl, ClientRequest, Server, ServerConfig};
+    use std::ffi::CString;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    /// The library runs one endpoint a process, so these take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    /// Stops the endpoint even when the test it was for has failed.
+    struct Turn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Turn {
+        fn take() -> Self {
+            Self(locked(&TURN))
+        }
+    }
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            apple_iroh_stop();
+        }
+    }
+
+    /// Lets in whoever shows this token.
+    #[derive(Debug)]
+    struct Wants(&'static str);
+
+    impl AccessControl for Wants {
+        async fn on_connect(&self, request: &ClientRequest) -> Access {
+            if request.auth_token().as_deref() == Some(self.0) {
+                Access::Allow
+            } else {
+                Access::Deny { reason: Some("not authorized".into()) }
+            }
+        }
+    }
+
+    /// The published relay, on this machine, and where it is.
+    fn relay(wants: Option<&'static str>) -> (Server, String) {
+        let mut config = iroh_relay::server::RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        if let Some(token) = wants {
+            config.access = Arc::new(Wants(token));
+        }
+        let mut server = ServerConfig::default();
+        server.relay = Some(config);
+        let server = runtime().block_on(Server::spawn(server)).unwrap();
+        let url = format!("http://{}/", server.http_addr().unwrap());
+        (server, url)
+    }
+
+    /// `apple_iroh_start` as a caller would, with a new key.
+    fn start_with(relays: &[(&str, Option<&str>)]) -> i32 {
+        with_entries(relays, |entries| {
+            apple_iroh_start(std::ptr::null(), 0, entries.as_ptr(), entries.len() as i32)
+        })
+    }
+
+    fn add(url: &str, token: Option<&str>) -> i32 {
+        with_entries(&[(url, token)], |entries| apple_iroh_add_relay(&entries[0]))
+    }
+
+    fn remove(url: &str) -> i32 {
+        apple_iroh_remove_relay(CString::new(url).unwrap().as_ptr())
+    }
+
+    fn with_entries<T>(relays: &[(&str, Option<&str>)], work: impl FnOnce(&[RelayEntry]) -> T) -> T {
+        let held: Vec<_> = relays
+            .iter()
+            .map(|(url, token)| (CString::new(*url).unwrap(), token.map(|token| CString::new(token).unwrap())))
+            .collect();
+        let entries: Vec<_> = held
+            .iter()
+            .map(|(url, token)| RelayEntry {
+                url: url.as_ptr(),
+                token: token.as_ref().map_or(std::ptr::null(), |token| token.as_ptr()),
+                quic_port: 0,
+            })
+            .collect();
+        work(&entries)
+    }
+
+    fn home() -> (String, i32) {
+        let mut buf = [0u8; 256];
+        let mut state = -1;
+        let written = apple_iroh_home(buf.as_mut_ptr() as *mut c_char, 256, &mut state);
+        assert!(written >= 0, "apple_iroh_home said {written}");
+        (String::from_utf8(buf[..written as usize].to_vec()).unwrap(), state)
+    }
+
+    fn until(what: &str, patience: u64, mut true_now: impl FnMut() -> bool) {
+        let began = std::time::Instant::now();
+        while !true_now() {
+            assert!(began.elapsed() < Duration::from_secs(patience), "never {what}; home is {:?}", home());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Another endpoint, with no UDP of its own, so a relay is the only way to
+    /// it. It takes every connection and keeps it.
+    fn far_side(url: &str) -> (Endpoint, CString) {
+        let map = RelayMap::from_iter([RelayConfig::new(url.parse().unwrap(), None)]);
+        let far = runtime().block_on(async {
+            let far = Endpoint::builder(presets::Minimal)
+                .alpns(vec![ALPN.to_vec()])
+                .relay_mode(RelayMode::Custom(map))
+                .clear_ip_transports()
+                .bind()
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(20), far.online()).await.unwrap();
+            far
+        });
+        let accepting = far.clone();
+        runtime().spawn(async move {
+            let mut kept = Vec::new();
+            while let Some(incoming) = accepting.accept().await {
+                if let Ok(conn) = incoming.await {
+                    kept.push(conn);
+                }
+            }
+        });
+        let id = CString::new(hex(far.id().as_bytes())).unwrap();
+        (far, id)
+    }
+
+    #[test]
+    fn nothing_starts_on_a_list_that_is_empty_or_wrong() {
+        let _turn = Turn::take();
+        assert_eq!(apple_iroh_start(std::ptr::null(), 0, std::ptr::null(), 0), ERR_RELAY);
+        assert_eq!(apple_iroh_start(std::ptr::null(), 0, std::ptr::null(), 2), ERR_RELAY);
+        assert_eq!(start_with(&[]), ERR_RELAY);
+        let good = "https://relay.example.org/";
+        for wrong in [
+            "",
+            "relay.example.org",
+            "https://",
+            "ftp://relay.example.org/",
+            // The token would cross the network in the clear.
+            "http://relay.example.org/",
+            "http://192.168.1.4/",
+            "http://localhost.example.org/",
+            "https://user:secret@relay.example.org/",
+        ] {
+            assert_eq!(start_with(&[(wrong, None)]), ERR_RELAY, "{wrong:?} alone");
+            assert_eq!(start_with(&[(good, None), (wrong, None)]), ERR_RELAY, "{wrong:?} beside a good one");
+        }
+        assert_eq!(start_with(&[(good, None), (good, None)]), ERR_RELAY, "one relay twice");
+        for token in ["", "two words", "line\nbreak", "é"] {
+            assert_eq!(start_with(&[(good, Some(token))]), ERR_RELAY, "the token {token:?}");
+        }
+        for port in [-1, 65536] {
+            let url = CString::new(good).unwrap();
+            let entry = RelayEntry { url: url.as_ptr(), token: std::ptr::null(), quic_port: port };
+            assert_eq!(apple_iroh_start(std::ptr::null(), 0, &entry, 1), ERR_RELAY, "port {port}");
+        }
+        assert!(endpoint().is_none());
+        assert!(locked(&RELAYS).is_empty());
+        let key = [7u8; 31];
+        let url = CString::new(good).unwrap();
+        let entry = RelayEntry { url: url.as_ptr(), token: std::ptr::null(), quic_port: 0 };
+        assert_eq!(apple_iroh_start(key.as_ptr(), 31, &entry, 1), ERR_BAD_KEY);
+    }
+
+    #[test]
+    fn an_endpoint_has_the_relays_it_was_given_and_no_lookup() {
+        let _turn = Turn::take();
+        let (_relay, url) = relay(None);
+        assert_eq!(start_with(&[(&url, None)]), 0);
+        let running = endpoint().unwrap();
+        assert!(running.address_lookup().unwrap().is_empty(), "a lookup service is set up");
+        until("connected", 20, || home() == (url.clone(), HOME_CONNECTED));
+        assert_eq!(remove(&url), ERR_RELAY, "the last relay was taken away");
+        assert_eq!(remove("https://relay.example.org/"), ERR_RELAY, "one never listed was taken away");
+        assert_eq!(add(&url, None), ERR_RELAY, "one already listed was added");
+        assert_eq!(add("", None), ERR_RELAY);
+        assert_eq!(apple_iroh_add_relay(std::ptr::null()), ERR_RELAY);
+    }
+
+    #[test]
+    fn a_dial_goes_through_every_relay_listed() {
+        let _turn = Turn::take();
+        let (_one, first) = relay(None);
+        let (_two, second) = relay(None);
+        let (_far_one, on_first) = far_side(&first);
+        let (_far_two, on_second) = far_side(&second);
+        assert_eq!(start_with(&[(&first, None), (&second, None)]), 0);
+        for id in [&on_first, &on_second] {
+            assert_eq!(apple_iroh_connect(id.as_ptr()), 0);
+            assert_eq!(apple_iroh_selected(id.as_ptr(), std::ptr::null_mut()), PATH_RELAY);
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_said_until_a_new_token_is_given_under_another_spelling() {
+        let _turn = Turn::take();
+        let (_relay, url) = relay(Some("right"));
+        assert_eq!(start_with(&[(&url, Some("wrong"))]), 0);
+        until("refused", 20, || home() == (url.clone(), HOME_REFUSED));
+        // Several tries go by, and iroh says it is connecting before each.
+        for _ in 0..60 {
+            assert_eq!(home(), (url.clone(), HOME_REFUSED));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let respelled = format!("{url}?2");
+        assert_eq!(add(&respelled, Some("right")), 0);
+        assert_eq!(remove(&url), 0);
+        until("connected", 20, || home() == (respelled.clone(), HOME_CONNECTED));
+    }
+
+    #[test]
+    fn a_relay_that_has_gone_is_failed_and_can_be_left_for_another() {
+        let _turn = Turn::take();
+        let (going, first) = relay(None);
+        let (_two, second) = relay(None);
+        assert_eq!(start_with(&[(&first, None)]), 0);
+        until("connected", 20, || home() == (first.clone(), HOME_CONNECTED));
+        runtime().block_on(going.shutdown()).ok();
+        until("failed", 30, || home() == (first.clone(), HOME_FAILED));
+        assert_eq!(add(&second, None), 0);
+        assert_eq!(remove(&first), 0);
+        until("on the other", 20, || home() == (second.clone(), HOME_CONNECTED));
+    }
+
+    #[test]
+    fn a_connection_counts_packets_while_idle_and_is_closed_alone() {
+        let _turn = Turn::take();
+        let (_relay, url) = relay(None);
+        let (_far, id) = far_side(&url);
+        let (_other, other) = far_side(&url);
+        let packets = |id: &CString| {
+            let mut received = 0u64;
+            (apple_iroh_packets(id.as_ptr(), &mut received), received)
+        };
+        assert_eq!(packets(&id), (ERR_NO_REMOTE, 0));
+        assert_eq!(apple_iroh_close(id.as_ptr()), ERR_NO_REMOTE);
+        assert_eq!(start_with(&[(&url, None)]), 0);
+        assert_eq!(apple_iroh_connect(id.as_ptr()), 0);
+        assert_eq!(apple_iroh_connect(other.as_ptr()), 0);
+        std::thread::sleep(Duration::from_secs(2));
+        let (ok, before) = packets(&id);
+        assert_eq!(ok, 0);
+        assert!(before > 0);
+        // Nothing is carried. iroh's own packet comes every 5 seconds.
+        std::thread::sleep(Duration::from_secs(11));
+        let (_, after) = packets(&id);
+        assert!(after >= before + 2, "{before} packets, and 11 s later {after}");
+
+        assert_eq!(apple_iroh_close(id.as_ptr()), 0);
+        assert_eq!(packets(&id).0, ERR_CLOSED);
+        assert_eq!(apple_iroh_path(id.as_ptr()), ERR_CLOSED);
+        assert_eq!(packets(&other).0, 0, "the other connection ended too");
+        assert_eq!(apple_iroh_connect(id.as_ptr()), 0, "no dialling again");
+        assert_eq!(packets(&id).0, 0);
     }
 }

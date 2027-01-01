@@ -22,7 +22,14 @@ path = "src/lib.rs"
 # The rest of the defaults are kept, `metrics` among them: iroh's own counters
 # are what `apple_iroh_moved` reads.
 iroh = { version = "=1.7.0", features = ["unstable-net-report"] }
+# iroh's own relay client, for the one type iroh doesn't pass on: a relay's port
+# for telling an endpoint its public address. Always the version iroh is.
+iroh-relay = { version = "=1.7.0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "net"] }
+
+[dev-dependencies]
+# The published relay itself, so the tests run through one on this machine.
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["server"] }
 
 [profile.release]
 # The consumer is an app binary. Size is the thing being traded for here.
