@@ -181,14 +181,21 @@ int32_t apple_iroh_carried(uint64_t *fields, int32_t cap);
  * APPLE_IROH_MOVED_FIELDS uint64 slots at the indices below; returns
  * APPLE_IROH_MOVED_FIELDS. (v0.11.0)
  *
- * Counted as each QUIC datagram goes out or comes in, over every connection, so
- * it is more than apple_iroh_carried counts for the same streams. UDP and IP
- * headers, and a relay's TLS and TCP, aren't in it.
+ * Counted by the QUIC datagram, over every connection, so it is more than
+ * apple_iroh_carried counts for the same streams. Only the datagram is counted.
+ * On a direct path that leaves out UDP and IP headers. On a relayed one it
+ * leaves out the relay protocol's own frame (over 32 bytes each time), the
+ * relay's pings, and WebSocket, TLS and TCP.
  *
- * Relay is only what connections sent and received through a relay. Direct is
- * all of iroh's UDP, so it also holds iroh's own checks of the network and its
- * tries for a direct path. Neither direct count is zero where every connection
- * was relayed, and both grow with nothing connected.
+ * Relay sent is counted when it is handed to the relay connection, so it can
+ * read slightly high if that connection breaks before the write finishes.
+ *
+ * Direct is everything on the endpoint's own UDP sockets, so it also holds
+ * iroh's checks of the network and its tries for a direct path. It is usually
+ * not zero where every connection was relayed, and it usually grows with
+ * nothing connected. On a network that drops UDP nothing arrives directly, and
+ * received stays at zero. The port mapper has sockets of its own, which aren't
+ * counted.
  *
  * Since the library loaded, across every endpoint it has run: unlike
  * apple_iroh_carried, stopping and starting doesn't reset it. Never blocks, and

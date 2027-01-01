@@ -248,16 +248,25 @@ readings taken that way says nothing about bytes: a session can be relayed for
 its first minute and send most of what it sends in that minute. This gives the
 bytes, sent and received, through a relay and directly.
 
-The counts are iroh's own, added to as each QUIC datagram goes out or comes in.
-They cover every connection and include what QUIC adds. They leave out UDP and
-IP headers, and a relay's TLS and TCP, so a relay's own bill reads a little
-higher.
+The counts are iroh's own, by the QUIC datagram. They cover every connection
+and include what QUIC adds. They leave out what goes around the datagrams:
 
-**Relay is only what connections carried. Direct is all of iroh's UDP**, so it
-also holds iroh's own checks of the network and its tries for a direct path.
-Neither direct count is zero where every connection was relayed, and both grow
-with nothing connected: on one Mac, 100 seconds with no peer read 308 KB sent
-and 117 KB received directly, and nothing through a relay.
+- on a direct path, UDP and IP headers;
+- on a relayed one, the relay protocol's own frame (a 32-byte endpoint id, a
+  type, ECN and sometimes a segment size), the relay's pings, and WebSocket, TLS
+  and TCP. So a relay's own bill reads higher, by most where datagrams are small.
+
+**Relay sent is counted when it is handed to the relay connection**, before the
+write finishes. If that connection breaks, up to 20 queued items can be counted
+and never sent, so it can read slightly high.
+
+**Direct is everything on the endpoint's own UDP sockets**, so it also holds
+iroh's checks of the network and its tries for a direct path. It is usually not
+zero where every connection was relayed, and it usually grows with nothing
+connected: on one Mac, 100 seconds with no peer read 308 KB sent and 117 KB
+received directly, and nothing through a relay. On a network that drops UDP
+nothing arrives directly, and received stays at zero. The port mapper has
+sockets of its own (UPnP, PCP, NAT-PMP), which aren't counted.
 
 They run from when the library loaded and `apple_iroh_stop` doesn't reset them:
 an app that rebuilds its endpoint to mend a connection is still in one session.
@@ -325,13 +334,18 @@ the consumer is an app binary and size is what is being traded for.
 
 | | |
 |---|---|
-| `libapple_iroh.a`, one architecture | ~14.0 MB |
-| `libapple_iroh.a`, universal slice | ~28 MB |
-| `AppleIroh.xcframework` | 67 MB |
-| `AppleIroh.xcframework.zip` | **21.5 MB** |
+| `libapple_iroh.a`, one architecture | 14.0 to 14.8 MB |
+| `libapple_iroh.a`, universal slice | 28.6 MB for the Simulator, 29.4 MB for macOS |
+| `AppleIroh.xcframework` | 102 MB |
+| `AppleIroh.xcframework.zip` | **31.2 MB** (31,150,436 bytes) |
 
-The zip was 12.8 MB at v0.1.1, when every slice was arm64 alone. Carrying
-x86\_64 for macOS and the Simulator is what the other 8.7 MB is.
+From [the last CI build of iroh 1.7.0 before it
+merged](https://github.com/misterbisson/apple-iroh/actions/runs/52687478868), at
+`bdfd74b`. The `xcframework` row is the sum of that build's five libraries.
+
+The zip was 12.8 MB at v0.1.1, when every slice was arm64 alone, and 21.5 MB at
+v0.2.0, with x86\_64 for macOS and the Simulator. It was 21.7 MB at v0.8.0 and
+30.3 MB at v0.9.0, which added the two tvOS slices.
 
 What an app *gains* is smaller than the archive, because the linker drops what
 nothing references. Measured separately against a trivial `main`, linked and

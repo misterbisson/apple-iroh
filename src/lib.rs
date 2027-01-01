@@ -651,19 +651,28 @@ pub extern "C" fn apple_iroh_carried(fields: *mut u64, cap: i32) -> i32 {
 /// `apple_iroh_selected` says which path is in use when it is asked. This says
 /// what each kind of path has carried, which is what a relay is paid for by.
 ///
-/// Counted by iroh's socket as each QUIC datagram goes out or comes in, so it
-/// covers every connection and everything QUIC adds: headers,
-/// acknowledgements, anything sent again. It is more than `apple_iroh_carried`
-/// counts for the same streams. It leaves out what goes around the datagrams,
-/// which is UDP and IP headers on a direct path and TLS and TCP on a relayed
-/// one.
+/// Counted by iroh's socket, by the QUIC datagram, so it covers every
+/// connection and everything QUIC adds: headers, acknowledgements, anything
+/// sent again. It is more than `apple_iroh_carried` counts for the same
+/// streams.
 ///
-/// **Relay is only what connections carried. Direct is all of iroh's UDP**, so
-/// it also holds iroh's own checks of the network and its tries for a direct
-/// path, counted as they are handed to the system. Neither direct count is zero
-/// where every connection was relayed, and both grow with nothing connected: on
-/// one Mac, 100 seconds with no peer read 308 KB sent and 117 KB received
-/// directly, and nothing through a relay.
+/// **It leaves out what goes around the datagrams.** On a direct path that is
+/// UDP and IP headers. On a relayed one it is the relay protocol's own frame (a
+/// 32-byte endpoint id, a type, ECN and sometimes a segment size), the relay's
+/// pings, and WebSocket, TLS and TCP. The frame matters most where datagrams
+/// are small.
+///
+/// **Relay sent is counted when it is handed to the relay connection**, before
+/// the write finishes. If that connection breaks, up to 20 queued items can be
+/// counted and never sent, so it can read slightly high.
+///
+/// **Direct is everything on the endpoint's own UDP sockets**, so it also holds
+/// iroh's checks of the network and its tries for a direct path. It is usually
+/// not zero where every connection was relayed, and it usually grows with
+/// nothing connected: on one Mac, 100 seconds with no peer read 308 KB sent and
+/// 117 KB received directly, and nothing through a relay. On a network that
+/// drops UDP nothing arrives directly, and received stays at zero. The port
+/// mapper has sockets of its own (UPnP, PCP, NAT-PMP), which aren't counted.
 ///
 /// **Since the library loaded, across every endpoint it has run**, unlike
 /// `apple_iroh_carried`: an app that rebuilds its endpoint to mend a
